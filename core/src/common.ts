@@ -155,7 +155,17 @@ export {
 export type {LlmEventSummarizerOptions} from './apps/llm_event_summarizer.js';
 export {createResumabilityConfig} from './apps/resumability_config.js';
 export type {ResumabilityConfig} from './apps/resumability_config.js';
+export {
+  getArtifactUri,
+  isArtifactRef,
+  parseArtifactUri,
+} from './artifacts/artifact_util.js';
 export type {
+  GetArtifactUriParams,
+  ParsedArtifactUri,
+} from './artifacts/artifact_util.js';
+export type {
+  ArtifactVersion,
   BaseArtifactService,
   DeleteArtifactRequest,
   ListArtifactKeysRequest,

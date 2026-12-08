@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {BaseArtifactService, CompositeSessionKey} from '@google/adk';
+import {
+  BaseArtifactService,
+  CompositeSessionKey,
+  getArtifactUri,
+} from '@google/adk';
 import {Part} from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it} from 'vitest';
 
@@ -669,6 +673,108 @@ export function runArtifactServiceTests(
         version,
       });
       expect(versionMetadata?.mimeType).not.toBe('image/png');
+    });
+
+    it('ignores a stray artifact:// fileData sibling (in-scope and out-of-scope) when text or inlineData is present', async () => {
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'other.txt',
+        artifact: {text: 'other target'},
+      });
+      const inScopeUri = getArtifactUri({
+        appName,
+        userId,
+        sessionId,
+        filename: 'other.txt',
+        version: 0,
+      });
+      const outOfScopeUri = getArtifactUri({
+        appName: 'other-app',
+        userId: 'other-user',
+        sessionId: 'other-session',
+        filename: 'secret.txt',
+        version: 0,
+      });
+
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'text-in-scope.txt',
+        artifact: {
+          text: 'hello',
+          fileData: {fileUri: inScopeUri, mimeType: 'application/pdf'},
+        },
+      });
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'text-out-of-scope.txt',
+        artifact: {
+          text: 'hello',
+          fileData: {fileUri: outOfScopeUri, mimeType: 'application/pdf'},
+        },
+      });
+
+      expect(
+        await service.loadArtifact({
+          appName,
+          userId,
+          sessionId,
+          filename: 'text-in-scope.txt',
+        }),
+      ).toEqual({text: 'hello'});
+      expect(
+        await service.loadArtifact({
+          appName,
+          userId,
+          sessionId,
+          filename: 'text-out-of-scope.txt',
+        }),
+      ).toEqual({text: 'hello'});
+
+      const data =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNiAAAABgDNjd8qAAAAAElFTkSuQmCC';
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'inline-in-scope.png',
+        artifact: {
+          inlineData: {data, mimeType: 'image/png'},
+          fileData: {fileUri: inScopeUri},
+        },
+      });
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'inline-out-of-scope.png',
+        artifact: {
+          inlineData: {data, mimeType: 'image/png'},
+          fileData: {fileUri: outOfScopeUri},
+        },
+      });
+
+      expect(
+        await service.loadArtifact({
+          appName,
+          userId,
+          sessionId,
+          filename: 'inline-in-scope.png',
+        }),
+      ).toEqual({inlineData: {data, mimeType: 'image/png'}});
+      expect(
+        await service.loadArtifact({
+          appName,
+          userId,
+          sessionId,
+          filename: 'inline-out-of-scope.png',
+        }),
+      ).toEqual({inlineData: {data, mimeType: 'image/png'}});
     });
   });
 

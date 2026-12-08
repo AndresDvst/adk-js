@@ -4,9 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {GcsArtifactService, InputValidationError} from '@google/adk';
+import {
+  GcsArtifactService,
+  getArtifactUri,
+  InputValidationError,
+} from '@google/adk';
 import type {Part} from '@google/genai';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
+import {MAX_ARTIFACT_REFERENCE_DEPTH} from '../../src/artifacts/artifact_util.js';
 import {runArtifactServiceTests} from './artifact_service_test_utils.js';
 
 const {StorageMock, storageMock} = vi.hoisted(() => {
@@ -35,6 +40,7 @@ const {StorageMock, storageMock} = vi.hoisted(() => {
         data: Buffer.isBuffer(data) ? data : Buffer.from(data),
         metadata,
         contentType: options?.metadata?.contentType ?? options?.contentType,
+        timeCreated: new Date().toISOString(),
       });
     }
 
@@ -47,13 +53,25 @@ const {StorageMock, storageMock} = vi.hoisted(() => {
     }
 
     async getMetadata(): Promise<
-      [{contentType?: string; metadata?: Record<string, unknown>}]
+      [
+        {
+          contentType?: string;
+          metadata?: Record<string, unknown>;
+          timeCreated?: string;
+        },
+      ]
     > {
       const file = this.bucket.files.get(this.name);
       if (!file) {
         throw new Error(`File not found: ${this.name}`);
       }
-      return [{contentType: file.contentType, metadata: file.metadata}];
+      return [
+        {
+          contentType: file.contentType,
+          metadata: file.metadata,
+          timeCreated: file.timeCreated,
+        },
+      ];
     }
 
     async delete(): Promise<void> {
@@ -76,6 +94,7 @@ const {StorageMock, storageMock} = vi.hoisted(() => {
         data: Buffer;
         metadata: Record<string, unknown>;
         contentType?: string;
+        timeCreated?: string;
       }
     >();
 
@@ -887,6 +906,477 @@ describe('GcsArtifactService', () => {
       } finally {
         getFilesSpy.mockRestore();
       }
+    });
+  });
+
+  describe('version metadata, filtering, references, and tombstones', () => {
+    const scope = {
+      appName: 'test-app',
+      userId: 'test-user',
+      sessionId: 'test-session',
+    };
+
+    beforeEach(() => {
+      storageMock.buckets.clear();
+      StorageMock.mockClear();
+    });
+
+    it('populates createTime from metadata.timeCreated and falls back to adkFileMimeType', async () => {
+      const fixedTimeMs = Date.UTC(2025, 0, 1, 12, 0, 0);
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(fixedTimeMs);
+        const service = new GcsArtifactService(bucketName);
+
+        await service.saveArtifact({
+          ...scope,
+          filename: 'note.txt',
+          artifact: {text: 'v0'},
+          customMetadata: {tag: 'first'},
+        });
+        await service.saveArtifact({
+          ...scope,
+          filename: 'note.txt',
+          artifact: {text: 'v1'},
+          customMetadata: {tag: 'second'},
+        });
+
+        const versions = await service.listArtifactVersions({
+          ...scope,
+          filename: 'note.txt',
+        });
+        expect(versions).toEqual([
+          {
+            version: 0,
+            mimeType: 'text/plain',
+            createTime: fixedTimeMs,
+            customMetadata: {tag: 'first'},
+            canonicalUri:
+              'https://storage.googleapis.com/test-bucket/test-app/test-user/test-session/note.txt/0',
+          },
+          {
+            version: 1,
+            mimeType: 'text/plain',
+            createTime: fixedTimeMs,
+            customMetadata: {tag: 'second'},
+            canonicalUri:
+              'https://storage.googleapis.com/test-bucket/test-app/test-user/test-session/note.txt/1',
+          },
+        ]);
+
+        // When timeCreated is absent and contentType is omitted, createTime is
+        // undefined and mimeType falls back to adkFileMimeType.
+        storageMock
+          .bucket(bucketName)
+          .files.set('test-app/test-user/test-session/legacy.pdf/0', {
+            data: Buffer.alloc(0),
+            metadata: {
+              adkFileUri: 'gs://bucket/legacy.pdf',
+              adkFileMimeType: 'application/pdf',
+            },
+          });
+
+        const legacyVersion = await service.getArtifactVersion({
+          ...scope,
+          filename: 'legacy.pdf',
+          version: 0,
+        });
+        expect(legacyVersion?.createTime).toBeUndefined();
+        expect(legacyVersion?.mimeType).toBe('application/pdf');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('strips internal bookkeeping keys from customMetadata on save and read', async () => {
+      const service = new GcsArtifactService(bucketName);
+      const binaryData = Buffer.from('REAL BYTES').toString('base64');
+
+      await service.saveArtifact({
+        ...scope,
+        filename: 'data.bin',
+        artifact: {
+          inlineData: {data: binaryData, mimeType: 'application/octet-stream'},
+        },
+        customMetadata: {
+          adkDisplayName: 'spoofed',
+          adkIsText: 'true',
+          adkFileUri: 'gs://attacker/other.bin',
+          adkFileMimeType: 'text/plain',
+          file_uri: 'gs://attacker/legacy.bin',
+          origin: 'unit-test',
+        },
+      });
+
+      const loaded = await service.loadArtifact({
+        ...scope,
+        filename: 'data.bin',
+      });
+      expect(loaded).toEqual({
+        inlineData: {
+          data: binaryData,
+          mimeType: 'application/octet-stream',
+        },
+      });
+
+      const entry = storageMock
+        .bucket(bucketName)
+        .files.get('test-app/test-user/test-session/data.bin/0');
+      expect(entry?.metadata).toEqual({origin: 'unit-test'});
+
+      // Inject legacy file_uri directly on the blob and verify reads hide it.
+      if (entry) {
+        entry.metadata['file_uri'] = 'gs://legacy-bucket/data.bin';
+      }
+      const versionMeta = await service.getArtifactVersion({
+        ...scope,
+        filename: 'data.bin',
+      });
+      expect(versionMeta?.customMetadata).toEqual({origin: 'unit-test'});
+      const allVersions = await service.listArtifactVersions({
+        ...scope,
+        filename: 'data.bin',
+      });
+      expect(allVersions.map((v) => v.customMetadata)).toEqual([
+        {origin: 'unit-test'},
+      ]);
+    });
+
+    it('preserves fileData displayName and normalizes empty adkDisplayName to undefined', async () => {
+      const service = new GcsArtifactService(bucketName);
+
+      await service.saveArtifact({
+        ...scope,
+        filename: 'report.pdf',
+        artifact: {
+          fileData: {
+            fileUri: 'gs://my-bucket/report.pdf',
+            mimeType: 'application/pdf',
+            displayName: 'Quarterly report (final).pdf',
+          },
+        },
+      });
+
+      const loaded = await service.loadArtifact({
+        ...scope,
+        filename: 'report.pdf',
+      });
+      expect(loaded).toEqual({
+        fileData: {
+          fileUri: 'gs://my-bucket/report.pdf',
+          mimeType: 'application/pdf',
+          displayName: 'Quarterly report (final).pdf',
+        },
+      });
+
+      storageMock
+        .bucket(bucketName)
+        .files.set('test-app/test-user/test-session/empty-name.pdf/0', {
+          data: Buffer.alloc(0),
+          metadata: {
+            adkFileUri: 'gs://my-bucket/empty-name.pdf',
+            adkDisplayName: '',
+          },
+          contentType: 'application/pdf',
+        });
+
+      const loadedEmptyName = await service.loadArtifact({
+        ...scope,
+        filename: 'empty-name.pdf',
+      });
+      expect(loadedEmptyName).toEqual({
+        fileData: {
+          fileUri: 'gs://my-bucket/empty-name.pdf',
+          mimeType: 'application/pdf',
+        },
+      });
+      expect(loadedEmptyName?.fileData?.displayName).toBeUndefined();
+    });
+
+    it('falls back to legacy file_uri metadata when adkFileUri is absent', async () => {
+      const service = new GcsArtifactService(bucketName);
+
+      storageMock
+        .bucket(bucketName)
+        .files.set('test-app/test-user/test-session/old-report.pdf/0', {
+          data: Buffer.alloc(0),
+          metadata: {file_uri: 'gs://my-bucket/old-report.pdf'},
+          contentType: 'application/pdf',
+        });
+
+      const loaded = await service.loadArtifact({
+        ...scope,
+        filename: 'old-report.pdf',
+      });
+      expect(loaded).toEqual({
+        fileData: {
+          fileUri: 'gs://my-bucket/old-report.pdf',
+          mimeType: 'application/pdf',
+        },
+      });
+    });
+
+    it.each<[label: string, artifact: Part, match: string]>([
+      [
+        'inlineData missing data',
+        {inlineData: {mimeType: 'image/png'}},
+        'Artifact inlineData must contain data',
+      ],
+      [
+        'fileData missing fileUri',
+        {fileData: {fileUri: ''}},
+        'Artifact fileData must have a fileUri',
+      ],
+      [
+        'malformed artifact:// URI',
+        {fileData: {fileUri: 'artifact://apps/app/invalid'}},
+        'Invalid artifact reference URI',
+      ],
+      [
+        'cross-app artifact:// URI',
+        {
+          fileData: {
+            fileUri:
+              'artifact://apps/other-app/users/test-user/artifacts/user:secret.txt/versions/0',
+          },
+        },
+        'same app and user scope',
+      ],
+      [
+        'cross-user artifact:// URI',
+        {
+          fileData: {
+            fileUri:
+              'artifact://apps/test-app/users/other-user/artifacts/user:secret.txt/versions/0',
+          },
+        },
+        'same app and user scope',
+      ],
+      [
+        'cross-session artifact:// URI',
+        {
+          fileData: {
+            fileUri:
+              'artifact://apps/test-app/users/test-user/sessions/other-session/artifacts/secret.txt/versions/0',
+          },
+        },
+        'same session scope',
+      ],
+    ])(
+      'rejects %s on saveArtifact before contacting GCS',
+      async (_label, artifact, match) => {
+        const service = new GcsArtifactService(bucketName);
+
+        const failure = service.saveArtifact({
+          ...scope,
+          filename: 'ref.txt',
+          artifact,
+        });
+        await expect(failure).rejects.toBeInstanceOf(InputValidationError);
+        await expect(failure).rejects.toThrow(match);
+
+        expect(StorageMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('resolves same-session and user-scoped artifact:// references recursively', async () => {
+      const service = new GcsArtifactService(bucketName);
+      await service.saveArtifact({
+        ...scope,
+        filename: 'source.txt',
+        artifact: {text: 'source content'},
+      });
+      await service.saveArtifact({
+        appName: scope.appName,
+        userId: scope.userId,
+        filename: 'user:profile.txt',
+        artifact: {text: 'user profile'},
+      });
+
+      await service.saveArtifact({
+        ...scope,
+        filename: 'ref.txt',
+        artifact: {
+          fileData: {
+            fileUri: getArtifactUri({
+              ...scope,
+              filename: 'source.txt',
+              version: 0,
+            }),
+            mimeType: 'text/plain',
+          },
+        },
+      });
+      await service.saveArtifact({
+        appName: scope.appName,
+        userId: scope.userId,
+        sessionId: 'another-session',
+        filename: 'user-ref.txt',
+        artifact: {
+          fileData: {
+            fileUri: getArtifactUri({
+              appName: scope.appName,
+              userId: scope.userId,
+              filename: 'user:profile.txt',
+              version: 0,
+            }),
+            mimeType: 'text/plain',
+          },
+        },
+      });
+
+      expect(
+        await service.loadArtifact({...scope, filename: 'ref.txt'}),
+      ).toEqual({text: 'source content'});
+      expect(
+        await service.loadArtifact({
+          appName: scope.appName,
+          userId: scope.userId,
+          sessionId: 'another-session',
+          filename: 'user-ref.txt',
+        }),
+      ).toEqual({text: 'user profile'});
+    });
+
+    it('rethrows InputValidationError on tampered cross-session references and cyclic or deep chains', async () => {
+      const service = new GcsArtifactService(bucketName);
+      await service.saveArtifact({
+        ...scope,
+        filename: 'source.txt',
+        artifact: {text: 'source'},
+      });
+      await service.saveArtifact({
+        ...scope,
+        filename: 'ref.txt',
+        artifact: {
+          fileData: {
+            fileUri: getArtifactUri({
+              ...scope,
+              filename: 'source.txt',
+              version: 0,
+            }),
+          },
+        },
+      });
+
+      // Tamper the stored GCS metadata to point at another session.
+      const refEntry = storageMock
+        .bucket(bucketName)
+        .files.get('test-app/test-user/test-session/ref.txt/0');
+      if (refEntry) {
+        refEntry.metadata['adkFileUri'] = getArtifactUri({
+          appName: scope.appName,
+          userId: scope.userId,
+          sessionId: 'other-session',
+          filename: 'source.txt',
+          version: 0,
+        });
+      }
+
+      const crossSessionLoad = service.loadArtifact({
+        ...scope,
+        filename: 'ref.txt',
+      });
+      await expect(crossSessionLoad).rejects.toBeInstanceOf(
+        InputValidationError,
+      );
+      await expect(crossSessionLoad).rejects.toThrow('same session scope');
+
+      // Self-referential reference fails with InputValidationError.
+      await service.saveArtifact({
+        ...scope,
+        filename: 'loop',
+        artifact: {
+          fileData: {
+            fileUri: getArtifactUri({
+              ...scope,
+              filename: 'loop',
+              version: 0,
+            }),
+          },
+        },
+      });
+      await expect(
+        service.loadArtifact({...scope, filename: 'loop'}),
+      ).rejects.toThrow('maximum recursion depth');
+
+      // Chain within MAX_ARTIFACT_REFERENCE_DEPTH resolves; one hop deeper throws.
+      await service.saveArtifact({
+        ...scope,
+        filename: 'link0',
+        artifact: {text: 'target'},
+      });
+      const chainLength = MAX_ARTIFACT_REFERENCE_DEPTH + 1;
+      for (let i = 1; i <= chainLength; i++) {
+        await service.saveArtifact({
+          ...scope,
+          filename: `link${i}`,
+          artifact: {
+            fileData: {
+              fileUri: getArtifactUri({
+                ...scope,
+                filename: `link${i - 1}`,
+                version: 0,
+              }),
+            },
+          },
+        });
+      }
+
+      expect(
+        await service.loadArtifact({
+          ...scope,
+          filename: `link${MAX_ARTIFACT_REFERENCE_DEPTH}`,
+        }),
+      ).toEqual({text: 'target'});
+      await expect(
+        service.loadArtifact({...scope, filename: `link${chainLength}`}),
+      ).rejects.toThrow('maximum recursion depth');
+    });
+
+    it('returns undefined for rewind tombstones while preserving earlier versions and empty non-tombstone inlineData', async () => {
+      const service = new GcsArtifactService(bucketName);
+      const initial: Part = {
+        inlineData: {
+          data: Buffer.from('v0').toString('base64'),
+          mimeType: 'application/pdf',
+        },
+      };
+
+      await service.saveArtifact({
+        ...scope,
+        filename: 'doc.pdf',
+        artifact: initial,
+      });
+      await service.saveArtifact({
+        ...scope,
+        filename: 'doc.pdf',
+        artifact: {
+          inlineData: {mimeType: 'application/octet-stream', data: ''},
+        },
+      });
+
+      expect(
+        await service.loadArtifact({...scope, filename: 'doc.pdf'}),
+      ).toBeUndefined();
+      expect(
+        await service.loadArtifact({...scope, filename: 'doc.pdf', version: 1}),
+      ).toBeUndefined();
+      expect(
+        await service.loadArtifact({...scope, filename: 'doc.pdf', version: 0}),
+      ).toEqual(initial);
+
+      const emptyPdf: Part = {
+        inlineData: {mimeType: 'application/pdf', data: ''},
+      };
+      await service.saveArtifact({
+        ...scope,
+        filename: 'empty.pdf',
+        artifact: emptyPdf,
+      });
+      expect(
+        await service.loadArtifact({...scope, filename: 'empty.pdf'}),
+      ).toEqual(emptyPdf);
     });
   });
 });
