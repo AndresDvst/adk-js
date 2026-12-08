@@ -54,6 +54,7 @@ import {
 } from 'vitest';
 
 import {
+  ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS,
   BaseLlm,
   BaseLlmConnection,
   createEvent,
@@ -169,6 +170,7 @@ beforeEach(async () => {
   logExporter.reset();
   await metricReader.collect();
   vi.stubEnv(CAPTURE_ENV, undefined);
+  vi.stubEnv(ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS, undefined);
   vi.stubEnv('ADK_EXPERIMENTAL_TELEMETRY', undefined);
   vi.stubEnv('ADK_EXPERIMENTAL_TELEMETRY_FEATURES', undefined);
   vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', undefined);
@@ -2061,6 +2063,150 @@ describe('recordSendData', () => {
       parsed[0].parts[0].functionResponse.response['nonSerializableBigInt'],
     ).toBe('<not serializable>');
   });
+
+  it('exports ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS as a public constant', () => {
+    expect(ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS).toBe(
+      'ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS',
+    );
+  });
+
+  it.each(['false', 'FALSE', '0', ' false ', ' 0 '])(
+    'records {} for gcp.vertex.agent.data when ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS is %j',
+    async (envValue) => {
+      vi.stubEnv(ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS, envValue);
+      const data: Content[] = [{role: 'user', parts: [{text: 'secret'}]}];
+
+      await recordSendData(
+        {invocationContext: createInvocationContext(), eventId: EVENT_ID, data},
+        async () => {},
+      );
+
+      expect(onlySpan('send_data').attributes['gcp.vertex.agent.data']).toBe(
+        '{}',
+      );
+    },
+  );
+
+  it.each([undefined, '', 'true', 'TRUE', ' true ', '1', 'yes'])(
+    'captures gcp.vertex.agent.data when ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS is %j',
+    async (envValue) => {
+      vi.stubEnv(ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS, envValue);
+      const data: Content[] = [{role: 'user', parts: [{text: 'hello'}]}];
+
+      await recordSendData(
+        {invocationContext: createInvocationContext(), eventId: EVENT_ID, data},
+        async () => {},
+      );
+
+      expect(
+        parseJsonAttribute(onlySpan('send_data'), 'gcp.vertex.agent.data'),
+      ).toEqual(data);
+    },
+  );
+
+  it.each([
+    {env: 'true', mode: 'NO_CONTENT', captures: false},
+    {env: 'true', mode: 'EVENT_ONLY', captures: false},
+    {env: undefined, mode: 'NO_CONTENT', captures: false},
+    {env: undefined, mode: 'EVENT_ONLY', captures: false},
+    {env: 'false', mode: 'SPAN_ONLY', captures: true},
+    {env: '0', mode: 'SPAN_AND_EVENT', captures: true},
+  ] as const)(
+    'overrides ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS ($env) with RunConfig.telemetry.captureMessageContent ($mode)',
+    async ({env, mode, captures}) => {
+      vi.stubEnv(ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS, env);
+      const invocationContext = createInvocationContext();
+      invocationContext.runConfig = {telemetry: {captureMessageContent: mode}};
+      const data: Content[] = [{role: 'user', parts: [{text: 'payload'}]}];
+
+      await recordSendData(
+        {invocationContext, eventId: EVENT_ID, data},
+        async () => {},
+      );
+
+      const span = onlySpan('send_data');
+      if (captures) {
+        expect(parseJsonAttribute(span, 'gcp.vertex.agent.data')).toEqual(data);
+      } else {
+        expect(span.attributes['gcp.vertex.agent.data']).toBe('{}');
+      }
+    },
+  );
+
+  it('keeps the ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS fallback when RunConfig.telemetry omits captureMessageContent', async () => {
+    vi.stubEnv(ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS, 'false');
+    const invocationContext = createInvocationContext();
+    invocationContext.runConfig = {
+      telemetry: {adkExperimentalTelemetryOptIn: true},
+    };
+    const data: Content[] = [{role: 'user', parts: [{text: 'payload'}]}];
+
+    await recordSendData(
+      {invocationContext, eventId: EVENT_ID, data},
+      async () => {},
+    );
+
+    expect(onlySpan('send_data').attributes['gcp.vertex.agent.data']).toBe(
+      '{}',
+    );
+  });
+
+  it.each([
+    {env: 'false', mode: 'SPAN_ONLY', expected: '{}'},
+    {
+      env: undefined,
+      mode: 'NO_CONTENT',
+      expected: '[{"role":"user","parts":[{"text":"payload"}]}]',
+    },
+  ] as const)(
+    'ignores RunConfig.telemetry.captureMessageContent ($mode) when ADK_TELEMETRY_IGNORE_RUN_CONFIG is enabled (env=$env)',
+    async ({env, mode, expected}) => {
+      vi.stubEnv('ADK_TELEMETRY_IGNORE_RUN_CONFIG', 'true');
+      vi.stubEnv(ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS, env);
+      const invocationContext = createInvocationContext();
+      invocationContext.runConfig = {
+        telemetry: {captureMessageContent: mode},
+      };
+      const data: Content[] = [{role: 'user', parts: [{text: 'payload'}]}];
+
+      await recordSendData(
+        {invocationContext, eventId: EVENT_ID, data},
+        async () => {},
+      );
+
+      expect(onlySpan('send_data').attributes['gcp.vertex.agent.data']).toBe(
+        expected,
+      );
+    },
+  );
+
+  it.each([
+    {env: undefined, captures: true},
+    {env: 'false', captures: false},
+  ] as const)(
+    'falls back to ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS ($env) when captureMessageContent is null',
+    async ({env, captures}) => {
+      vi.stubEnv(ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS, env);
+      const invocationContext = createInvocationContext();
+      const telemetry: TelemetryConfig = JSON.parse(
+        '{"captureMessageContent":null}',
+      );
+      invocationContext.runConfig = {telemetry};
+      const data: Content[] = [{role: 'user', parts: [{text: 'payload'}]}];
+
+      await recordSendData(
+        {invocationContext, eventId: EVENT_ID, data},
+        async () => {},
+      );
+
+      const span = onlySpan('send_data');
+      if (captures) {
+        expect(parseJsonAttribute(span, 'gcp.vertex.agent.data')).toEqual(data);
+      } else {
+        expect(span.attributes['gcp.vertex.agent.data']).toBe('{}');
+      }
+    },
+  );
 });
 
 describe('metrics', () => {
@@ -3067,6 +3213,22 @@ describe('per-run telemetry overrides', () => {
       ).toEqual([]);
     },
   );
+
+  it('treats null telemetry overrides and null adkExperimentalTelemetryOptIn as unset', async () => {
+    vi.stubEnv('ADK_EXPERIMENTAL_TELEMETRY_FEATURES', 'grounding');
+    const nullOverrides: TelemetryConfig = JSON.parse('null');
+    const nullOptIn: TelemetryConfig = JSON.parse(
+      '{"adkExperimentalTelemetryOptIn":null}',
+    );
+
+    await runWith(nullOverrides);
+    expect(groundingAttributes()).not.toEqual([]);
+
+    spanExporter.reset();
+    await metricReader.collect();
+    await runWith(nullOptIn);
+    expect(groundingAttributes()).not.toEqual([]);
+  });
 
   it.each(['true', '1', ' TRUE '])(
     'ignores every override when ADK_TELEMETRY_IGNORE_RUN_CONFIG is %j',

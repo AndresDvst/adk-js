@@ -533,6 +533,7 @@ export {
   isStaleSessionError,
 } from './sessions/stale_session_error.js';
 export {State, StateSchemaError, isStateSchemaError} from './sessions/state.js';
+export {ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS} from './telemetry/api/instrumentation.js';
 export type {
   ContentCapturingMode,
   ExperimentalFeature,

@@ -86,6 +86,7 @@ const EVENT_ACTIONS_KEY_MAP: Readonly<Record<string, string>> = {
   agent_state: 'agentState',
   end_of_agent: 'endOfAgent',
   set_model_response: 'setModelResponse',
+  rewind_before_invocation_id: 'rewindBeforeInvocationId',
 };
 
 const PART_KEY_MAP: Readonly<Record<string, string>> = {
@@ -867,6 +868,7 @@ const eventActionsSchema = z
     agentState: plainRecordSchema.optional(),
     endOfAgent: z.boolean().optional(),
     setModelResponse: z.unknown().optional(),
+    rewindBeforeInvocationId: z.string().optional(),
   })
   .loose();
 

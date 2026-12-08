@@ -117,6 +117,7 @@ import {
 } from './internal/trace/tracer.js';
 import {startWorkflowSpan} from './internal/trace/workflow.js';
 
+export {ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS} from './internal/common/config.js';
 export type {
   ContentCapturingMode,
   ExperimentalFeature,

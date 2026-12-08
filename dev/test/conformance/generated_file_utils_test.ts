@@ -411,5 +411,36 @@ describe('generated_file_utils', () => {
         thoughtSignature: 'sig-1',
       });
     });
+
+    it('round-trips actions.rewindBeforeInvocationId as rewind_before_invocation_id', async () => {
+      const originalSession = createSession({
+        id: 'sess-rewind',
+        appName: 'rewindApp',
+        userId: 'user-1',
+        events: [
+          createEvent({
+            id: 'evt-rewind',
+            author: 'user',
+            invocationId: 'inv-2',
+            actions: createEventActions({
+              rewindBeforeInvocationId: 'inv-1',
+            }),
+          }),
+        ],
+      });
+
+      const savedPath = await saveRecordedSession(
+        tempDir,
+        originalSession,
+        StreamingMode.NONE,
+      );
+      const rawYaml = await fs.readFile(savedPath, 'utf-8');
+      expect(rawYaml).toContain('rewind_before_invocation_id: inv-1');
+
+      const reloaded = await loadRecordedSession(tempDir, StreamingMode.NONE);
+      expect(reloaded?.events[0]?.actions.rewindBeforeInvocationId).toBe(
+        'inv-1',
+      );
+    });
   });
 });

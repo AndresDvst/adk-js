@@ -83,6 +83,11 @@ export interface EventActions {
    * yielded as the final model response event.
    */
   setModelResponse?: unknown;
+
+  /**
+   * The invocation ID to rewind to. This is only set for a rewind event.
+   */
+  rewindBeforeInvocationId?: string;
 }
 
 /**
@@ -93,7 +98,8 @@ export interface EventActions {
  *   override the defaults. Record fields (`stateDelta`, `artifactDelta`,
  *   `requestedAuthConfigs`, `requestedToolConfirmations`) default to `{}`;
  *   scalar fields (`skipSummarization`, `transferToAgent`, `escalate`,
- *   `endOfAgent`, `setModelResponse`) default to `undefined`.
+ *   `endOfAgent`, `setModelResponse`, `rewindBeforeInvocationId`) default to
+ *   `undefined`.
  * @returns A fully populated {@link EventActions} object.
  */
 export function createEventActions(
@@ -111,8 +117,8 @@ export function createEventActions(
 /**
  * Returns whether the given {@link EventActions} still holds only its default
  * values, i.e. the event carries no state, artifact, auth, confirmation,
- * transfer, escalation, summarization, agent state, end-of-agent signal, or
- * structured model response.
+ * transfer, escalation, summarization, agent state, end-of-agent signal,
+ * structured model response, or rewind target.
  *
  * An actions object is considered non-default when any record field has at
  * least one entry, or when any scalar field has been explicitly set (including
@@ -132,7 +138,8 @@ export function isDefaultEventActions(actions: EventActions): boolean {
     actions.transferToAgent === undefined &&
     actions.escalate === undefined &&
     actions.endOfAgent === undefined &&
-    actions.setModelResponse === undefined
+    actions.setModelResponse === undefined &&
+    actions.rewindBeforeInvocationId === undefined
   );
 }
 
@@ -215,8 +222,9 @@ function carryStateDeltaStamps(
  * 2. **Nested record fields** (`stateDelta`, `agentState`) — nested plain
  *    objects are merged recursively; arrays and class instances are replaced.
  * 3. **Scalar fields** (`skipSummarization`, `transferToAgent`, `escalate`,
- *    `endOfAgent`, `setModelResponse`) — last-writer-wins: the value from the
- *    last source that sets the field is kept.
+ *    `endOfAgent`, `setModelResponse`, `rewindBeforeInvocationId`) —
+ *    last-writer-wins: the value from the last source that sets the field is
+ *    kept.
  *
  * @param sources - Ordered list of partial {@link EventActions} to merge.
  *   Falsy entries are silently skipped.
@@ -285,6 +293,9 @@ export function mergeEventActions(
     }
     if (source.setModelResponse !== undefined) {
       result.setModelResponse = source.setModelResponse;
+    }
+    if (source.rewindBeforeInvocationId !== undefined) {
+      result.rewindBeforeInvocationId = source.rewindBeforeInvocationId;
     }
   }
   return result;
