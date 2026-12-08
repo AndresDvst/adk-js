@@ -500,4 +500,240 @@ describe('LiveResponseAggregator', () => {
       },
     ]);
   });
+
+  it('splits mixed text and functionCall modelTurn into partial text, full text, and non-partial functionCall', () => {
+    const aggregator = new LiveResponseAggregator('gemini-2.5-flash');
+
+    const res1 = Array.from(
+      aggregator.processMessage(
+        liveServerMessage({
+          serverContent: {
+            modelTurn: {role: 'model', parts: [{text: 'Earlier '}]},
+          },
+        }),
+      ),
+    );
+    expect(res1).toHaveLength(1);
+
+    const res2 = Array.from(
+      aggregator.processMessage(
+        liveServerMessage({
+          serverContent: {
+            modelTurn: {
+              role: 'model',
+              parts: [
+                {text: 'checking'},
+                {
+                  functionCall: {
+                    id: 'fc-1',
+                    name: 'checkStatus',
+                    args: {target: 'job-1'},
+                  },
+                },
+              ],
+            },
+          },
+        }),
+      ),
+    );
+
+    expect(res2).toEqual([
+      {
+        content: {role: 'model', parts: [{text: 'checking'}]},
+        partial: true,
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        content: {role: 'model', parts: [{text: 'Earlier checking'}]},
+        partial: false,
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-1',
+                name: 'checkStatus',
+                args: {target: 'job-1'},
+              },
+            },
+          ],
+        },
+        modelVersion: 'gemini-2.5-flash',
+      },
+    ]);
+    expect(res2[2].partial).toBeUndefined();
+  });
+
+  it('preserves groundingMetadata on full text and turnComplete when mixed modelTurn ends a turn', () => {
+    const aggregator = new LiveResponseAggregator('gemini-2.5-flash');
+    const groundingMetadata: GroundingMetadata = {
+      groundingChunks: [{web: {uri: 'https://example.com', title: 'Example'}}],
+    };
+
+    const res = Array.from(
+      aggregator.processMessage(
+        liveServerMessage({
+          serverContent: {
+            modelTurn: {
+              role: 'model',
+              parts: [
+                {text: 'Checking'},
+                {
+                  functionCall: {
+                    id: 'fc-2',
+                    name: 'checkStatus',
+                    args: {target: 'job-2'},
+                  },
+                },
+              ],
+            },
+            turnComplete: true,
+            interrupted: false,
+            groundingMetadata,
+          },
+        }),
+      ),
+    );
+
+    expect(res).toEqual([
+      {
+        content: {role: 'model', parts: [{text: 'Checking'}]},
+        partial: true,
+        interrupted: false,
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        content: {role: 'model', parts: [{text: 'Checking'}]},
+        partial: false,
+        groundingMetadata,
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-2',
+                name: 'checkStatus',
+                args: {target: 'job-2'},
+              },
+            },
+          ],
+        },
+        interrupted: false,
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        turnComplete: true,
+        interrupted: false,
+        groundingMetadata,
+        modelVersion: 'gemini-2.5-flash',
+      },
+    ]);
+
+    const nextTurn = Array.from(
+      aggregator.processMessage(
+        liveServerMessage({serverContent: {turnComplete: true}}),
+      ),
+    );
+    expect(nextTurn).toEqual([
+      {turnComplete: true, modelVersion: 'gemini-2.5-flash'},
+    ]);
+  });
+
+  it('flushes pendingGroundingMetadata from an earlier chunk once onto full text in a mixed turnComplete message', () => {
+    const aggregator = new LiveResponseAggregator('gemini-2.5-flash');
+    const groundingMetadata: GroundingMetadata = {
+      groundingChunks: [{web: {uri: 'https://example.com', title: 'Earlier'}}],
+    };
+
+    Array.from(
+      aggregator.processMessage(
+        liveServerMessage({
+          serverContent: {
+            modelTurn: {role: 'model', parts: [{text: 'First '}]},
+            groundingMetadata,
+          },
+        }),
+      ),
+    );
+
+    const res = Array.from(
+      aggregator.processMessage(
+        liveServerMessage({
+          serverContent: {
+            modelTurn: {
+              role: 'model',
+              parts: [
+                {text: 'second'},
+                {functionCall: {id: 'fc-3', name: 'checkStatus', args: {}}},
+              ],
+            },
+            turnComplete: true,
+          },
+        }),
+      ),
+    );
+
+    expect(res).toEqual([
+      {
+        content: {role: 'model', parts: [{text: 'second'}]},
+        partial: true,
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        content: {role: 'model', parts: [{text: 'First second'}]},
+        partial: false,
+        groundingMetadata,
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        content: {
+          role: 'model',
+          parts: [{functionCall: {id: 'fc-3', name: 'checkStatus', args: {}}}],
+        },
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        turnComplete: true,
+        modelVersion: 'gemini-2.5-flash',
+      },
+    ]);
+  });
+
+  it('keeps functionCall non-partial when paired with empty text', () => {
+    const aggregator = new LiveResponseAggregator('gemini-2.5-flash');
+
+    const res = Array.from(
+      aggregator.processMessage(
+        liveServerMessage({
+          serverContent: {
+            modelTurn: {
+              parts: [
+                {text: ''},
+                {functionCall: {id: 'fc-4', name: 'checkStatus', args: {}}},
+              ],
+            },
+          },
+        }),
+      ),
+    );
+
+    expect(res).toEqual([
+      {
+        content: {
+          parts: [
+            {text: ''},
+            {functionCall: {id: 'fc-4', name: 'checkStatus', args: {}}},
+          ],
+        },
+        modelVersion: 'gemini-2.5-flash',
+      },
+    ]);
+    expect(res[0].partial).toBeUndefined();
+  });
 });

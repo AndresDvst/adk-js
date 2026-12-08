@@ -78,6 +78,7 @@ import {
   Content,
   ContentUnion,
   FinishReason,
+  LiveServerMessage,
   Modality,
   Part,
   Schema,
@@ -127,6 +128,7 @@ import {
   INSTRUCTION_BEGIN,
   INSTRUCTION_END,
 } from '../../src/utils/fencing_utils.js';
+import {LiveResponseAggregator} from '../../src/utils/live_connection_utils.js';
 import {logger} from '../../src/utils/logger.js';
 
 class MockLlmConnection implements BaseLlmConnection {
@@ -1635,6 +1637,102 @@ describe('LlmAgent partial function call events', () => {
 
     expect(executed).toEqual(['only']);
     expect(history).toEqual(['text', 'call', 'response', 'text']);
+  });
+
+  it('does not set longRunningToolIds or treat partial functionCall chunks as final in SSE mode', async () => {
+    const executed: string[] = [];
+    const lookupTool = new LongRunningFunctionTool({
+      name: 'longRunningLookup',
+      description: 'Starts a long-running lookup.',
+      parameters: z4.object({jobName: z4.string()}),
+      execute: ({jobName}) => {
+        executed.push(jobName);
+        return undefined;
+      },
+    });
+    const model = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  name: 'longRunningLookup',
+                  args: {jobName: 'partOne'},
+                },
+              },
+            ],
+          },
+          partial: true,
+        },
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-lro-1',
+                  name: 'longRunningLookup',
+                  args: {jobName: 'partTwo'},
+                },
+              },
+            ],
+          },
+          partial: true,
+        },
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-lro-1',
+                  name: 'longRunningLookup',
+                  args: {jobName: 'finalJob'},
+                },
+              },
+            ],
+          },
+          partial: false,
+        },
+      ],
+    ]);
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: 'testApp',
+      agent: new LlmAgent({name: 'lroAgent', model, tools: [lookupTool]}),
+      sessionService,
+    });
+    const session = await sessionService.createSession({
+      appName: 'testApp',
+      userId: 'user-1',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'start lookup'}]},
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+    })) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(3);
+    expect(events[0].partial).toBe(true);
+    expect(events[0].content?.parts?.[0]?.functionCall?.id).toMatch(/^adk-/);
+    expect(events[0].longRunningToolIds).toEqual([]);
+    expect(isFinalResponse(events[0])).toBe(false);
+
+    expect(events[1].partial).toBe(true);
+    expect(events[1].longRunningToolIds).toEqual([]);
+    expect(isFinalResponse(events[1])).toBe(false);
+
+    expect(events[2].partial).toBe(false);
+    expect(events[2].longRunningToolIds).toEqual(['fc-lro-1']);
+    expect(isFinalResponse(events[2])).toBe(true);
+    expect(executed).toEqual(['finalJob']);
   });
 });
 
@@ -3738,6 +3836,142 @@ describe('LlmAgent live streaming tools and supportCfc', () => {
     expect(events[0].timestamp).toBe(1_700_000_000_100);
     expect(events[1].timestamp).toBe(1_700_000_000_200);
     expect(events[2].timestamp).toBe(1_700_000_000_300);
+  });
+
+  it('executes mixed text and functionCall live turns and ignores partial long-running chunks until final', async () => {
+    const regularCalls: string[] = [];
+    const longRunningCalls: string[] = [];
+    const checkStatus = new FunctionTool({
+      name: 'checkStatus',
+      description: 'Checks job status.',
+      parameters: z4.object({target: z4.string()}),
+      execute: ({target}) => {
+        regularCalls.push(target);
+        return {state: 'ready'};
+      },
+    });
+    const longTask = new LongRunningFunctionTool({
+      name: 'longTask',
+      description: 'Starts an async task.',
+      parameters: z4.object({step: z4.string()}),
+      execute: ({step}) => {
+        longRunningCalls.push(step);
+        return undefined;
+      },
+    });
+    const aggregator = new LiveResponseAggregator('gemini-2.5-flash');
+    const mixedResponses = Array.from(
+      aggregator.processMessage(
+        Object.assign(new LiveServerMessage(), {
+          serverContent: {
+            modelTurn: {
+              role: 'model',
+              parts: [
+                {text: 'Checking status'},
+                {
+                  functionCall: {
+                    id: 'fc-live-regular-1',
+                    name: 'checkStatus',
+                    args: {target: 'job-1'},
+                  },
+                },
+              ],
+            },
+            turnComplete: true,
+          },
+        }),
+      ),
+    );
+    const connection = new ScriptedLiveConnection([
+      ...mixedResponses,
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-live-lro-1',
+                name: 'longTask',
+                args: {step: 'partial'},
+              },
+            },
+          ],
+        },
+        partial: true,
+      },
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-live-lro-1',
+                name: 'longTask',
+                args: {step: 'final'},
+              },
+            },
+          ],
+        },
+        partial: false,
+        turnComplete: true,
+      },
+    ]);
+    const agent = new LlmAgent({
+      name: 'liveMixedAgent',
+      model: new ScriptedLiveLlm(connection),
+      tools: [checkStatus, longTask],
+    });
+    const liveRequestQueue = new LiveRequestQueue();
+    const ctx = new InvocationContext({
+      invocationId: 'inv-live-mixed',
+      session: createSession({
+        id: 'sess-live-mixed',
+        appName: 'testApp',
+        userId: 'user-1',
+      }),
+      agent,
+      liveRequestQueue,
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    try {
+      for await (const event of agent.runLive(ctx)) {
+        events.push(event);
+      }
+    } finally {
+      liveRequestQueue.close();
+    }
+
+    expect(regularCalls).toEqual(['job-1']);
+    expect(connection.sentContents).toHaveLength(1);
+    expect(connection.sentContents[0].parts?.[0]?.functionResponse).toEqual({
+      id: 'fc-live-regular-1',
+      name: 'checkStatus',
+      response: {state: 'ready'},
+    });
+
+    const partialLroEvent = events.find(
+      (e) =>
+        e.partial === true &&
+        getFunctionCalls(e).some((fc) => fc.id === 'fc-live-lro-1'),
+    );
+    const finalLroEvent = events.find(
+      (e) =>
+        e.partial === false &&
+        getFunctionCalls(e).some((fc) => fc.id === 'fc-live-lro-1'),
+    );
+    expect(partialLroEvent).toBeDefined();
+    expect(partialLroEvent?.longRunningToolIds).toEqual([]);
+    expect(partialLroEvent ? isFinalResponse(partialLroEvent) : undefined).toBe(
+      false,
+    );
+    expect(finalLroEvent).toBeDefined();
+    expect(finalLroEvent?.longRunningToolIds).toEqual(['fc-live-lro-1']);
+    expect(finalLroEvent ? isFinalResponse(finalLroEvent) : undefined).toBe(
+      true,
+    );
+    expect(longRunningCalls).toEqual(['final']);
   });
 });
 
